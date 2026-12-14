@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>SRT 字幕质检</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf3f1;color:#162822;font:16px/1.55 system-ui}main{max-width:790px;margin:auto;padding:32px 18px}h1{margin:0;font-size:clamp(28px,6vw,48px);line-height:1.15}header p{color:#42554e}.card{padding:18px;margin:16px 0;border:1px solid #cadbd4;background:white;border-radius:16px}label{display:block;font-weight:650;margin:8px 0}textarea{display:block;width:100%;min-height:155px;resize:vertical;font:14px/1.5 ui-monospace,monospace}input,textarea,button{font:inherit;border:1px solid #6a857b;border-radius:8px;padding:8px;color:#162822;background:#fff}input[type=file]{max-width:100%}input[type=number]{width:90px}button{cursor:pointer;margin:5px 6px 0 0}button.primary{background:#164b3a;color:white}.result{margin:12px 0;padding:12px;border-left:4px solid #137554;background:#f1f7f4;white-space:pre-wrap;overflow-wrap:anywhere}small{color:#43574f}li{margin:7px 0;overflow-wrap:anywhere}button:focus-visible,input:focus-visible,textarea:focus-visible{outline:3px solid #a75d14;outline-offset:2px}
+</style>
+<main>
+<header><small>离线工具 · 不上传、不修改字幕</small><h1>SRT 字幕质检</h1><p>在导入剪辑时间线前，找出时间轴重叠、时码错误和阅读过快的字幕。</p></header>
+<section class="card" aria-label="字幕输入">
+<label for="file">打开 UTF-8 的 .srt 文件</label><input id="file" type="file" accept=".srt,text/plain">
+<label for="srt">或粘贴 SRT 内容</label><textarea id="srt" spellcheck="false"></textarea>
+<label for="cps">阅读速度上限（字符/秒）</label><input id="cps" type="number" value="24" min="1" max="500" step="0.1">
+<br><button id="run" class="primary" type="button">检查字幕</button><button id="demo" type="button">载入示例</button><button id="copy" type="button" hidden>选中报告</button>
+</section>
+<section class="card" aria-label="检查结果">
+<div id="summary" class="result" role="status">等待字幕输入。</div><ol id="issues"></ol>
+<textarea id="report" readonly hidden aria-label="可复制的质检报告"></textarea>
+<small>阅读速度是可调参考，不是平台标准。工具不能判断翻译质量或字幕与语音是否同步。</small>
+</section></main>
+<script>
+'use strict';
+const DEMO = '1\n00:00:01,000 --> 00:00:04,000\n出门前记得关灯。\n\n2\n00:00:03,500 --> 00:00:04,150\nI left the keys on the kitchen table.\n\n3\n00:00:05,000 --> 00:00:04,900\n这一条的结束时间写反了。';
+function inspectSrt(input, limit = 24) {
+ const text = input.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
+ const blocks = text ? text.split(/\n[ \t]*\n(?:[ \t]*\n)*/) : [];
+ const ts = /^(\d{2,6}):([0-5]\d):([0-5]\d)[,.](\d{3})$/;
+ const timing = /^(\S+)[ \t]+-->[ \t]+(\S+)(?:[ \t]+(?:[XY][12]:\d+[ \t]*)+)?$/i;
+ function ms(t) {const m=ts.exec(t);return m ? ((+m[1]*60 + +m[2])*60 + +m[3])*1000 + +m[4] : null;}
+ const plain = s => s.replace(/<\/?(?:b|i|u|font)(?:\s[^<>]*)?>/gi,'').replace(/\{\\an[1-9]\}/g,'').replace(/\s+/gu,' ').trim();
+ const issues=[], valid=[], indexSeen=new Set();
+ const add=(cue, code, message)=>issues.push({cue,code,message});
+ let prev=null;
+ for(const [i,block] of blocks.entries()) {
+   const lines=block.split('\n');
+   const hasId=/^\d+$/.test(lines[0].trim());
+   const id=hasId ? lines.shift().trim().replace(/^0+(?=\d)/,'') : null;
+   const cue='第 '+(i+1)+' 段'+(id===null?'':'（序号 '+id+'）');
+   if(id===null)add(cue,'index','缺少数字序号。');
+   else if(indexSeen.has(id))add(cue,'index','字幕序号重复。');
+   else indexSeen.add(id);
+   const raw=lines.shift()??'', m=timing.exec(raw.trim());
+   const start=m?ms(m[1]):null,end=m?ms(m[2]):null;
+   const body=plain(lines.join(' '));
+   if(!body)add(cue,'empty','字幕正文为空。');
+   if(start===null||end===null){add(cue,'timing','无法解析时码：'+(raw.trim()||'（空）'));continue;}
+   if(end<=start){add(cue,'duration','结束时间必须晚于开始时间。');continue;}
+   if(prev!==null&&start<prev)add(cue,'order','开始时间比前一段早，检查顺序。');
+   prev=start;
+   const rate=Array.from(body).length*1000/(end-start);
+   if(rate>limit)add(cue,'cps',rate.toFixed(1)+' 字符/秒，超过 '+limit+'。');
+   valid.push({cue,start,end,index:i});
+ }
+ let longest=null;
+ for(const item of [...valid].sort((a,b)=>a.start-b.start||a.index-b.index)){
+   if(longest&&item.start<longest.end){
+     const overlap=Math.min(item.end,longest.end)-item.start;
+     add(item.cue,'overlap','与'+longest.cue+'重叠 '+(overlap/1000).toFixed(3)+' 秒。');
+   }
+   if(!longest||item.end>longest.end)longest=item;
+ }
+ return {total:blocks.length, valid:valid.length, issues};
+}
+const $=id=>document.getElementById(id), srt=$('srt'), summary=$('summary'), issues=$('issues'), report=$('report'), copy=$('copy'), file=$('file');
+let version=0;
+function clearResult(message){issues.replaceChildren();summary.textContent=message;report.hidden=true;report.value='';copy.hidden=true;}
+function run() {
+ let limit=$('cps').valueAsNumber;
+ if(!Number.isFinite(limit)||limit<1||limit>500){clearResult('请输入 1 到 500 之间的阅读速度上限。');return;}
+ const out=inspectSrt(srt.value,limit);
+ if(!out.total){clearResult('请先打开或粘贴 SRT 文件。');return;}
+ const message='检查 '+out.total+' 段｜时码有效 '+out.valid+' 段｜发现 '+out.issues.length+' 项'+(out.issues.length?'':'（按当前规则）');
+ clearResult(message);
+ for(const issue of out.issues){const li=document.createElement('li');li.textContent=issue.cue+'：'+issue.message;issues.append(li);}
+ report.value=[message,...out.issues.map(x=>x.cue+'：'+x.message)].join('\n');copy.hidden=false;
+}
+$('run').addEventListener('click',run);
+$('demo').addEventListener('click',()=>{version++;file.value='';srt.value=DEMO;run();});
+srt.addEventListener('input',()=>{version++;clearResult('字幕已修改，请重新检查。');});
+$('cps').addEventListener('input',()=>clearResult('检查阈值已修改，请重新检查。'));
+copy.addEventListener('click',()=>{report.hidden=false;report.focus();report.select();});
+file.addEventListener('change',async e=>{
+ const selected=e.target.files[0];if(!selected)return;
+ const token=++version;
+ if(selected.size>5*1024*1024){clearResult('文件超过 5 MB。可以粘贴需要检查的片段。');return;}
+ clearResult('正在读取字幕…');
+ try{
+  const decoded=new TextDecoder('utf-8',{fatal:true}).decode(await selected.arrayBuffer());
+  if(token===version){srt.value=decoded;run();}
+ }catch{if(token===version)clearResult('无法读取 UTF-8 字幕。请用文本编辑器另存为 UTF-8，或粘贴字幕内容。');}
+});
+</script></html>
+
